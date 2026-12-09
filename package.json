@@ -1,0 +1,13 @@
+{
+  "name": "venue-trace",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "22.23.4", "npm": "10.9.9" },
+  "packageManager": "npm@10.9.9",
+  "scripts": {
+    "build": "node scripts/check.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "acceptance": "node scripts/acceptance.mjs"
+  }
+}
