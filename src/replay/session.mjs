@@ -50,7 +50,12 @@ class Session {
   #perThread(event) {
     const context = this.#thread(event);
     if (context.frame) {
-      context.frame.addUntil(event.tick, context.stack.current);
+      if (event.kind === 'sample') {
+        const resolution = this.#addresses.resolve(event.pid, event.a);
+        context.frame.addUntil(event.tick, { kind: 'sample', resolution }, event);
+      } else {
+        context.frame.addUntil(event.tick, context.stack.current, event);
+      }
     }
     switch (event.kind) {
       case 'enter':
@@ -67,6 +72,10 @@ class Session {
         break;
       case 'end':
         this.#end(context, event);
+        break;
+      case 'sample':
+        // Sampling points carry no stack transition; the frame ledger recorded
+        // the bracketed interval and the resolved observation above.
         break;
     }
   }
@@ -111,9 +120,10 @@ class Session {
   #loss(event) {
     this.#lost += event.last - event.first + 1;
     this.#lossSeen = true;
+    const gapAnchor = { kind: 'capture-gap', sequence: event.first };
     for (const context of this.#active) {
-      context.frame.addUntil(event.from, context.stack.current);
-      context.frame.addUntil(event.until, { kind: 'unknown', reason: 'capture-gap' });
+      context.frame.addUntil(event.from, context.stack.current, gapAnchor);
+      context.frame.addUntil(event.until, { kind: 'unknown', reason: 'capture-gap' }, gapAnchor);
     }
     for (const context of this.#threads.values()) {
       context.stack.invalidate();
@@ -159,7 +169,7 @@ class Session {
     }
     for (const context of this.#active) {
       if (!capture.truncated) {
-        context.frame.addUntil(this.#lastTick, context.stack.current);
+        context.frame.addUntil(this.#lastTick, context.stack.current, { kind: 'eof', sequence: null });
       }
       this.#close(context, capture.truncated ? 'truncated' : 'open-at-eof');
     }

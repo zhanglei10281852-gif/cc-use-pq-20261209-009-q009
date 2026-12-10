@@ -13,8 +13,16 @@ export const EventCode = Object.freeze({
   leave: 4,
   begin: 5,
   end: 6,
-  reset: 7
+  reset: 7,
+  sample: 8
 });
+
+// Internal record names accepted by the encoder as aliases for the sampling point.
+const EventAliases = new Map([
+  ['sample-point', 'sample'],
+  ['sampling', 'sample'],
+  ['samplePoint', 'sample']
+]);
 
 const Kind = new Map(Object.entries(EventCode).map(([name, code]) => [code, name]));
 const magic = Buffer.from('VTR1');
@@ -70,6 +78,9 @@ function decodeEvent(bytes, offset) {
     case 'enter':
     case 'leave':
       invalid(a > 0n && b === 0n && c === 0n, sequence, 'invalid instruction address');
+      break;
+    case 'sample':
+      invalid(a > 0n && b === 0n && c === 0n, sequence, 'invalid sampling point address');
       break;
     case 'reset':
       invalid(a === 0n && b === 0n && c === 0n, sequence, 'invalid stack reset payload');
@@ -129,7 +140,13 @@ export function encodeCapture(run, records, declared = records.length) {
   bytes.writeUInt32LE(declared, 16);
   for (const [index, event] of records.entries()) {
     const offset = HEADER_BYTES + EVENT_BYTES * index;
-    const code = EventCode[event.kind];
+    let code;
+    if (typeof event.kind === 'number') {
+      code = event.kind;
+    } else {
+      const kindName = EventAliases.get(event.kind) ?? event.kind;
+      code = EventCode[kindName];
+    }
     if (!Kind.has(code)) {
       throw new EvidenceError('TRACE_EVENT', 'cannot encode unknown record kind');
     }

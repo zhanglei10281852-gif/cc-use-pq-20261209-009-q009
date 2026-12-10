@@ -3,7 +3,7 @@ import {
   canonicalJson
 } from '../contracts.mjs';
 import { EVENT_BYTES, MAX_EVENTS } from '../capture/format.mjs';
-import { decideFrame, countFrames } from '../replay/frame.mjs';
+import { decideFrameEvidence, countFrames } from '../replay/frame.mjs';
 import { MAX_DIAGNOSTICS, MAX_FRAMES } from '../replay/session.mjs';
 
 const frameFields = [
@@ -12,6 +12,19 @@ const frameFields = [
   'leadingSymbol', 'status', 'verdict'
 ];
 const symbolFields = ['key', 'buildId', 'image', 'name', 'offset', 'ns', 'mappings'];
+const sampleFields = ['records', 'coverageNs', 'groups', 'bounds'];
+const sampleGroupFields = [
+  'kind', 'split', 'mappingSequence', 'address', 'firstSequence', 'lastSequence',
+  'sampleCount', 'firstNs', 'lastNs', 'leftNs', 'rightNs', 'lowerNs', 'upperNs', 'pointNs'
+];
+const sampleBoundFields = [
+  'key', 'buildId', 'image', 'name', 'offset', 'lowerNs', 'upperNs', 'pointNs',
+  'samples', 'calls', 'evidence'
+];
+const sampleSplits = new Set([
+  'mapping-reuse', 'routine-change', 'mapping-generation', 'observation-change',
+  'precise-boundary', 'capture-gap'
+]);
 const qualityFields = ['declaredRecords', 'availableRecords', 'missingSequences', 'partialBytes', 'diagnosticsOmitted'];
 const countsFields = ['closed', 'incomplete', 'withinBudget', 'attributed', 'uncertain'];
 const unknownReasons = new Set(['unmapped', 'no-symbol', 'stack-untrusted', 'capture-gap']);
@@ -72,13 +85,107 @@ function verifyTimeBreakdown(frame) {
   const unknown = decimal(frame.unknownNs, 'unknown duration');
   const idle = decimal(frame.idleNs, 'idle duration');
   const duration = decimal(frame.durationNs, 'frame duration');
-  expect(unknown === unknownTotal && known + unknown + idle === duration,
+  const coverage = frame.sample === undefined ? 0n : decimal(frame.sample.coverageNs, 'sampled coverage');
+  expect(unknown === unknownTotal && known + unknown + idle + coverage === duration,
     'REPORT_DURATION', 'frame time buckets do not account for the observed duration');
-  return { symbols, unknown, idle, duration };
+  return { symbols, unknown, idle, duration, known, coverage };
+}
+
+function verifySampleGroup(group, closingSequence) {
+  fields(group, sampleGroupFields, 'sample group');
+  expect(group.kind === 'sample-call', 'REPORT_SAMPLE', 'unsupported sample group kind');
+  expect(group.split === null || sampleSplits.has(group.split),
+    'REPORT_SAMPLE', 'invalid sample group split reason');
+  if (group.mappingSequence === null) {
+    expect(group.mappingSequence === null, 'REPORT_SAMPLE', 'mapping sequence must be null or an integer');
+  } else {
+    integer(group.mappingSequence, 'sample mapping sequence', 1, closingSequence);
+  }
+  hex(group.address, 'sample address');
+  integer(group.firstSequence, 'sample first sequence', 1, closingSequence);
+  integer(group.lastSequence, 'sample last sequence', group.firstSequence, closingSequence);
+  integer(group.sampleCount, 'sample group hits', 1, MAX_EVENTS);
+  const first = decimal(group.firstNs, 'sample first time');
+  const last = decimal(group.lastNs, 'sample last time');
+  const left = decimal(group.leftNs, 'sample bracket left');
+  const right = decimal(group.rightNs, 'sample bracket right');
+  expect(first <= last && left <= first && last <= right,
+    'REPORT_SAMPLE', 'sample bracket endpoints are out of order');
+  const lower = decimal(group.lowerNs, 'sample lower bound');
+  const upper = decimal(group.upperNs, 'sample upper bound');
+  expect(lower <= upper, 'REPORT_SAMPLE', 'sample lower bound exceeds upper bound');
+  const point = decimal(group.pointNs, 'sample point estimate');
+  expect(lower === last - first, 'REPORT_SAMPLE', 'sample lower bound disagrees with its observations');
+  expect(upper === right - left, 'REPORT_SAMPLE', 'sample upper bound disagrees with its bracket');
+  expect(point === lower + (upper - lower) / 2n,
+    'REPORT_SAMPLE', 'sample point estimate must be the bound midpoint');
+  return group;
+}
+
+function verifySampleSection(sample, frame, closingSequence) {
+  object(sample, 'frame sample');
+  fields(sample, sampleFields, 'frame sample');
+  integer(sample.records, 'sample records', 1, MAX_EVENTS);
+  const coverage = decimal(sample.coverageNs, 'sampled coverage');
+  const duration = decimal(frame.durationNs, 'frame duration');
+  expect(coverage <= duration, 'REPORT_SAMPLE', 'sampled coverage exceeds frame duration');
+  const groups = array(sample.groups, 'sample groups', MAX_EVENTS)
+    .map(group => verifySampleGroup(group, closingSequence));
+  expect(sample.records === groups.reduce((sum, group) => sum + group.sampleCount, 0),
+    'REPORT_SAMPLE', 'sample groups do not account for every sample record');
+  const groupIndex = new Map(groups.map(group => [canonicalJson(group), group]));
+  const bounds = array(sample.bounds, 'sample bounds', MAX_EVENTS);
+  const keys = new Set();
+  for (const bound of bounds) {
+    fields(bound, sampleBoundFields, 'sample bound');
+    digest(bound.buildId, 'sample symbol build identifier');
+    text(bound.image, 'sample symbol image name');
+    text(bound.name, 'sample symbol name', 240);
+    hex(bound.offset, 'sample symbol offset');
+    expect(bound.key === bound.buildId + ':' + bound.offset,
+      'REPORT_SAMPLE', 'sample symbol key disagrees with its image identity');
+    expect(!keys.has(bound.key), 'REPORT_SAMPLE', 'duplicate sample routine identity');
+    keys.add(bound.key);
+    const lower = decimal(bound.lowerNs, 'sample bound lower');
+    const upper = decimal(bound.upperNs, 'sample bound upper');
+    expect(lower <= upper, 'REPORT_SAMPLE', 'sample routine lower bound exceeds upper bound');
+    const point = decimal(bound.pointNs, 'sample bound point');
+    expect(lower <= point && point <= upper, 'REPORT_SAMPLE', 'sample point estimate lies outside its range');
+    integer(bound.samples, 'sample bound hits', 1, MAX_EVENTS);
+    integer(bound.calls, 'sample bound calls', 1, MAX_EVENTS);
+    const evidence = array(bound.evidence, 'sample bound evidence', MAX_EVENTS);
+    expect(evidence.length === bound.calls, 'REPORT_SAMPLE', 'sample call evidence count disagrees');
+    let sumLower = 0n;
+    let sumUpper = 0n;
+    let sumPoint = 0n;
+    let sumSamples = 0;
+    let previousSequence = 0;
+    for (const row of evidence) {
+      verifySampleGroup(row, closingSequence);
+      expect(groupIndex.has(canonicalJson(row)), 'REPORT_SAMPLE', 'bound evidence is not a reported sample group');
+      expect(row.firstSequence > previousSequence, 'REPORT_SAMPLE', 'sample evidence is out of sequence order');
+      previousSequence = row.firstSequence;
+      sumLower += BigInt(row.lowerNs);
+      sumUpper += BigInt(row.upperNs);
+      sumPoint += BigInt(row.pointNs);
+      sumSamples += row.sampleCount;
+    }
+    expect(lower === sumLower && upper === sumUpper && BigInt(bound.pointNs) === sumPoint &&
+      bound.samples === sumSamples,
+    'REPORT_SAMPLE', 'sample routine bounds disagree with their call evidence');
+  }
+  return sample;
 }
 
 function verifyFrame(frame, previousOpening) {
-  fields(frame, frameFields, 'frame');
+  object(frame, 'frame');
+  for (const key of frameFields) {
+    expect(Object.hasOwn(frame, key), 'INVALID_SCHEMA', 'frame lacks ' + key);
+  }
+  for (const key of Object.keys(frame)) {
+    expect(frameFields.includes(key) || key === 'sample',
+      'INVALID_SCHEMA', 'frame has unexpected field ' + key);
+  }
   integer(frame.pid, 'frame process', 1);
   integer(frame.thread, 'frame thread', 1);
   decimal(frame.id, 'frame identifier', 1n);
@@ -92,13 +199,19 @@ function verifyFrame(frame, previousOpening) {
   }
   const start = decimal(frame.startNs, 'frame start');
   const end = decimal(frame.endNs, 'frame end');
-  const budget = decimal(frame.budgetNs, 'frame budget', 1n);
-  const { symbols, unknown, idle, duration } = verifyTimeBreakdown(frame);
+  decimal(frame.budgetNs, 'frame budget', 1n);
+  const { symbols, duration } = verifyTimeBreakdown(frame);
   expect(end - start === duration, 'REPORT_DURATION', 'frame endpoints disagree with duration');
-  const verdict = decideFrame(duration, budget, idle, unknown, symbols, frame.status);
-  expect(frame.verdict === verdict &&
-    frame.leadingSymbol === (verdict === 'attributed' ? symbols[0].key : null),
-  'REPORT_VERDICT', 'frame verdict disagrees with the evidence');
+  const closingSequence = frame.endSequence ?? 0xffffffff;
+  if (frame.sample !== undefined) {
+    verifySampleSection(frame.sample, frame, closingSequence);
+  }
+  const decision = decideFrameEvidence(frame);
+  expect(frame.verdict === decision.verdict && frame.leadingSymbol === decision.leadingSymbol,
+    'REPORT_VERDICT', 'frame verdict disagrees with the evidence');
+  if (decision.verdict === 'attributed' && frame.sample === undefined) {
+    expect(frame.leadingSymbol === symbols[0].key, 'REPORT_VERDICT', 'leading symbol disagrees with order');
+  }
 }
 
 function verifyFrames(rows) {

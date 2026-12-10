@@ -8,7 +8,7 @@ import { explainFiles } from '../src/evidence/explain.mjs';
 
 const commands = new Map([
   ['analyze', { arguments: 2, flags: ['out'] }],
-  ['show', { arguments: 1, flags: ['from', 'to', 'pid', 'thread', 'verdict'] }],
+  ['show', { arguments: 1, flags: ['from', 'to', 'pid', 'thread', 'verdict', 'basis'] }],
   ['timeline', { arguments: 2, flags: ['from', 'to', 'pid', 'thread', 'after', 'limit'] }],
   ['compare', { arguments: 2, flags: [] }],
   ['verify', { arguments: 3, flags: [] }],
@@ -18,7 +18,7 @@ const commands = new Map([
 const help = [
   'Venue Trace',
   '  analyze CAPTURE MANIFEST [--out FILE]',
-  '  show BUNDLE [--from NS] [--to NS] [--pid PID] [--thread TID] [--verdict VERDICT]',
+  '  show BUNDLE [--from NS] [--to NS] [--pid PID] [--thread TID] [--verdict VERDICT] [--basis precise-call|sampled|mixed]',
   '  timeline CAPTURE MANIFEST [--from NS] [--to NS] [--pid PID] [--thread TID] [--after SEQ] [--limit N]',
   '  compare BASELINE CANDIDATE',
   '  verify BUNDLE CAPTURE MANIFEST',
@@ -69,7 +69,8 @@ async function run({ command, paths, options }) {
         to: options.get('to'),
         pid: numericOption(options, 'pid'),
         thread: numericOption(options, 'thread'),
-        verdict: options.get('verdict')
+        verdict: options.get('verdict'),
+        basis: options.get('basis')
       });
     }
     case 'timeline':

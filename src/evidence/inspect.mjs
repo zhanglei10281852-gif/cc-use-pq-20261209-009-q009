@@ -1,4 +1,5 @@
 import { compareBig, compareText, decimal, expect, integer } from '../contracts.mjs';
+import { classifyIntervalChange, frameEvidenceBasis } from '../replay/sampling.mjs';
 
 export function selectFrames(report, options = {}) {
   const from = options.from === undefined ? 0n : decimal(options.from, 'window start');
@@ -6,9 +7,18 @@ export function selectFrames(report, options = {}) {
   const pid = options.pid === undefined ? null : integer(options.pid, 'process filter', 1);
   const thread = options.thread === undefined ? null : integer(options.thread, 'thread filter', 1);
   const verdict = options.verdict ?? null;
+  const basis = options.basis ?? null;
   expect(to === null || to > from, 'INVALID_WINDOW', 'window end must follow window start');
   expect(verdict === null || ['within-budget', 'attributed', 'uncertain', 'incomplete'].includes(verdict),
     'INVALID_FILTER', 'unknown frame verdict');
+  expect(basis === null || ['precise-call', 'sampled', 'mixed', 'precise'].includes(basis),
+    'INVALID_FILTER', 'unknown evidence basis');
+  const basisMatch = frame => {
+    if (basis === null) return true;
+    const actual = frameEvidenceBasis(frame);
+    if (basis === 'precise') return actual === 'precise-call';
+    return actual === basis;
+  };
   const frames = report.frames.filter(frame => {
     const begin = BigInt(frame.startNs);
     const end = BigInt(frame.endNs);
@@ -16,7 +26,8 @@ export function selectFrames(report, options = {}) {
       begin >= from && (to === null || begin < to) :
       end > from && (to === null || begin < to);
     return inWindow && (pid === null || frame.pid === pid) &&
-      (thread === null || frame.thread === thread) && (verdict === null || frame.verdict === verdict);
+      (thread === null || frame.thread === thread) && (verdict === null || frame.verdict === verdict) &&
+      basisMatch(frame);
   });
   return {
     run: report.run,
@@ -78,6 +89,9 @@ function pair(key, before, after) {
   if (before.budgetNs !== after.budgetNs) {
     return { ...identity, disposition: 'budget-changed' };
   }
+  if (before.sample !== undefined || after.sample !== undefined) {
+    return pairSampled(key, before, after, identity);
+  }
   const durationDeltaNs = delta(before.durationNs, after.durationNs);
   const unknownDeltaNs = delta(before.unknownNs, after.unknownNs);
   if (before.unknownNs !== '0' || after.unknownNs !== '0') {
@@ -90,6 +104,131 @@ function pair(key, before, after) {
     unknownDeltaNs,
     idleDeltaNs: delta(before.idleNs, after.idleNs),
     symbols: compareSymbols(before, after)
+  };
+}
+
+function zeroRoutineRow(key, name) {
+  return { key, name: name ?? key, preciseNs: 0n, lowerNs: 0n, upperNs: 0n, pointNs: 0n, hasSample: false };
+}
+
+function routineRanges(frame) {
+  const rows = new Map();
+  const ensure = (key, name) => {
+    let row = rows.get(key);
+    if (row === undefined) {
+      row = zeroRoutineRow(key, name);
+      rows.set(key, row);
+    }
+    if (name && (!row.name || row.name === key)) row.name = name;
+    return row;
+  };
+  for (const symbol of frame.symbols ?? []) {
+    const row = ensure(symbol.key, symbol.name);
+    row.preciseNs += BigInt(symbol.ns);
+  }
+  for (const bound of frame.sample?.bounds ?? []) {
+    const row = ensure(bound.key, bound.name);
+    row.lowerNs += BigInt(bound.lowerNs);
+    row.upperNs += BigInt(bound.upperNs);
+    row.pointNs += BigInt(bound.pointNs);
+    row.hasSample = true;
+  }
+  return rows;
+}
+
+function intervalPayload(row) {
+  const lower = row.preciseNs + row.lowerNs;
+  const upper = row.preciseNs + row.upperNs;
+  const point = row.preciseNs + row.pointNs;
+  const basis = row.hasSample ? (row.preciseNs > 0n ? 'mixed' : 'sampled') : 'precise-call';
+  return {
+    basis,
+    preciseNs: row.preciseNs.toString(),
+    lowerNs: lower.toString(),
+    upperNs: upper.toString(),
+    pointNs: point.toString()
+  };
+}
+
+function signedDelta(before, after) {
+  return (after - before).toString();
+}
+
+function pairSampled(key, before, after, identity) {
+  const beforeRows = routineRanges(before);
+  const afterRows = routineRanges(after);
+  const keys = new Set([...beforeRows.keys(), ...afterRows.keys()]);
+  const routines = [];
+  const confirmed = [];
+  const unconfirmed = [];
+  for (const routineKey of keys) {
+    const left = beforeRows.get(routineKey) ?? zeroRoutineRow(routineKey, afterRows.get(routineKey)?.name);
+    const right = afterRows.get(routineKey) ?? zeroRoutineRow(routineKey, beforeRows.get(routineKey)?.name);
+    const beforeRange = intervalPayload(left);
+    const afterRange = intervalPayload(right);
+    const beforeLower = BigInt(beforeRange.lowerNs);
+    const beforeUpper = BigInt(beforeRange.upperNs);
+    const afterLower = BigInt(afterRange.lowerNs);
+    const afterUpper = BigInt(afterRange.upperNs);
+    const classification = classifyIntervalChange(beforeLower, beforeUpper, afterLower, afterUpper);
+    const pointDeltaNs = signedDelta(BigInt(beforeRange.pointNs), BigInt(afterRange.pointNs));
+    const row = {
+      key: routineKey,
+      name: right.name !== routineKey ? right.name : left.name,
+      before: beforeRange,
+      after: afterRange,
+      pointDeltaNs,
+      rangeDeltaLowerNs: signedDelta(beforeLower, afterLower),
+      rangeDeltaUpperNs: signedDelta(beforeUpper, afterUpper),
+      classification
+    };
+    routines.push(row);
+    const summary = {
+      key: routineKey, name: row.name, classification,
+      beforeRange: { lowerNs: beforeRange.lowerNs, upperNs: beforeRange.upperNs },
+      afterRange: { lowerNs: afterRange.lowerNs, upperNs: afterRange.upperNs },
+      pointDeltaNs
+    };
+    if (classification === 'confirmed-increase' || classification === 'confirmed-decrease') {
+      confirmed.push(summary);
+    } else if (classification === 'overlap-indeterminate') {
+      unconfirmed.push({ ...summary, apparentSlower: BigInt(pointDeltaNs) > 0n });
+    }
+  }
+  routines.sort((a, b) => compareText(a.key, b.key));
+  const increases = confirmed.filter(row => row.classification === 'confirmed-increase');
+  const decreases = confirmed.filter(row => row.classification === 'confirmed-decrease');
+  let findingStatus = 'unchanged';
+  if (increases.length > 0 && decreases.length === 0) {
+    findingStatus = 'confirmed-slowdown';
+  } else if (decreases.length > 0 && increases.length === 0) {
+    findingStatus = 'confirmed-speedup';
+  } else if (confirmed.length > 0) {
+    findingStatus = 'mixed-confirmed';
+  } else if (unconfirmed.some(row => row.apparentSlower)) {
+    findingStatus = 'indeterminate-slowdown';
+  } else if (unconfirmed.length > 0) {
+    findingStatus = 'indeterminate';
+  }
+  return {
+    ...identity,
+    disposition: 'sampled-comparison',
+    durationDeltaNs: delta(before.durationNs, after.durationNs),
+    unknownDeltaNs: delta(before.unknownNs, after.unknownNs),
+    idleDeltaNs: delta(before.idleNs, after.idleNs),
+    evidenceBasis: { before: frameEvidenceBasis(before), after: frameEvidenceBasis(after) },
+    boundaries: {
+      before: { startSequence: before.startSequence, endSequence: before.endSequence,
+        startNs: before.startNs, endNs: before.endNs },
+      after: { startSequence: after.startSequence, endSequence: after.endSequence,
+        startNs: after.startNs, endNs: after.endNs }
+    },
+    routines,
+    finding: {
+      status: findingStatus,
+      confirmed,
+      unconfirmed
+    }
   };
 }
 
@@ -106,12 +245,24 @@ export function compareReports(before, after) {
     missing: 0,
     incomplete: 0,
     'budget-changed': 0,
-    'partial-evidence': 0
+    'partial-evidence': 0,
+    'sampled-comparison': 0
+  };
+  const findings = {
+    'confirmed-slowdown': 0,
+    'confirmed-speedup': 0,
+    'mixed-confirmed': 0,
+    'indeterminate-slowdown': 0,
+    indeterminate: 0,
+    unchanged: 0
   };
   const frames = [];
   for (const key of keys) {
     const row = pair(key, baseline.get(key), current.get(key));
-    counts[row.disposition]++;
+    counts[row.disposition] = (counts[row.disposition] ?? 0) + 1;
+    if (row.disposition === 'sampled-comparison') {
+      findings[row.finding.status] += 1;
+    }
     frames.push(row);
   }
   return {
@@ -120,6 +271,7 @@ export function compareReports(before, after) {
     baselineRun: before.run,
     candidateRun: after.run,
     counts,
+    findings,
     frames
   };
 }

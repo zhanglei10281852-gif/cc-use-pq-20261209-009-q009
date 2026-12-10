@@ -56,6 +56,8 @@ function recordRow(event, addresses, images) {
     case 'enter':
     case 'leave':
       return resolvedAddress(event, addresses);
+    case 'sample':
+      return { ...resolvedAddress(event, addresses), observation: 'sample-point', boundary: 'sample' };
     case 'begin':
       return { ...coordinates(event), kind: event.kind, frame: event.a.toString(), budgetNs: event.b.toString() };
     case 'end':

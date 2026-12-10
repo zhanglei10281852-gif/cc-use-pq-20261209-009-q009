@@ -55,6 +55,8 @@ export const enter = (tick, a = 0x1010, options = {}) =>
 export const leave = (tick, a = 0x1010, options = {}) =>
   ({ kind: 'leave', tick, thread: 1, a, ...options });
 export const reset = (tick, options = {}) => ({ kind: 'reset', tick, thread: 1, ...options });
+export const sample = (tick, a = 0x1010, options = {}) =>
+  ({ kind: 'sample', tick, thread: 1, a, b: 0n, c: 0n, ...options });
 
 export function simpleFrame(duration = 13, { id = 1, base = 0x1000, budget = 10 } = {}) {
   return [
